@@ -195,18 +195,26 @@ fn media_viewer<'a>(a: &'a App, v: &'a super::MediaViewer) -> Element<'a> {
         .height(Fill).align_y(Center).spacing(8);
     let mut footer = row![container(meta(v.error.as_deref().unwrap_or(&m.text), p.ink_muted)).width(Fill)].spacing(8);
     if a.size.0 < 820.0 { footer = footer.push(action("Go to message", M::MediaJump)); }
+    let mut seek = None;
     if m.path.is_some() && matches!(m.kind.as_str(), "video" | "gif" | "sticker") {
         let label = if v.playing { "Pause" } else if v.position > 0.0 { "Resume" } else { "Play" };
         footer = footer.push(action(label, M::MediaPlay));
         if m.kind == "video" {
-            let seconds = v.position as u32;
-            footer = footer.push(meta(format!("{}:{:02}", seconds / 60, seconds % 60), p.ink_muted))
-                .push(action("−10s", M::MediaSeek(seconds.saturating_sub(10))))
-                .push(action("+10s", M::MediaSeek((seconds + 10).min(m.seconds.unwrap_or(i64::MAX) as u32))))
-                .push(action(if v.muted { "Unmute" } else { "Mute" }, M::MediaMute));
+            footer = footer.push(action(if v.muted { "Unmute" } else { "Mute" }, M::MediaMute));
+            if let Some(total) = m.seconds.filter(|total| *total > 0) {
+                let at = (v.position as u32).min(total as u32);
+                let clock = |seconds: u32| format!("{}:{:02}", seconds / 60, seconds % 60);
+                seek = Some(row![
+                    meta(clock(at), p.ink_muted),
+                    seek_bar(p, at, total as u32),
+                    meta(clock(total as u32), p.ink_muted),
+                ].align_y(Center).spacing(10));
+            }
         }
     }
-    let mut content = column![tools, body, footer].padding(16).spacing(10);
+    let mut content = column![tools, body].padding(16).spacing(10);
+    if let Some(seek) = seek { content = content.push(seek); }
+    content = content.push(footer);
     if let Some(thread) = &a.thread {
         let gallery: Vec<_> = thread.messages.iter().filter(|m| m.pictured() || m.kind == "sticker").collect();
         if let Some(index) = gallery.iter().position(|m| m.id == v.id) {

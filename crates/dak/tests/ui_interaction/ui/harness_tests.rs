@@ -1411,3 +1411,57 @@ fn mentions_use_names_and_pinned_messages_have_a_bar_notice_and_cycle() {
     assert!(!h.has_text("Aarav Short: short message 2", Scope::Window), "the pinned bar is gone");
     assert!(h.has_text("Aarav Short unpinned a message.", Scope::Thread), "{}", h.diagnostics());
 }
+
+#[test]
+fn video_viewer_space_seek_bar_and_gallery_keys() {
+    // Narrow window: the seek bar still gets the full width.
+    let mut h = Harness::with_size(560.0, 760.0);
+    let clip = h.data_dir().join("clip.mp4");
+    std::fs::write(&clip, b"not really a video").unwrap();
+    let clip = clip.to_string_lossy().into_owned();
+    h.app_videos(SHORT_ID, &[("vid-1", 60, &clip), ("vid-2", 30, &clip)]);
+    h.click_text("Aarav Short", Scope::List);
+    h.system(Message::File("vid-1".into()));
+
+    assert_eq!(h.media_state(), Some(("vid-1".into(), false, 0.0)));
+    assert!(h.has_text("Play", Scope::Window) && h.has_text("1:00", Scope::Window), "{}", h.diagnostics());
+    let bar = h.probe().focusables.iter()
+        .find(|(id, _, _)| id.as_ref() == Some(&iced::advanced::widget::Id::new(super::SEEK)))
+        .map(|(_, bounds, _)| *bounds)
+        .expect("seek bar is laid out");
+    assert!(bar.width > 300.0 && bar.x + bar.width <= 560.0, "seek bar fits narrow width: {bar:?}");
+
+    // Space plays and pauses; a key a widget took is not a shortcut.
+    assert!(h.viewer_key(Named::Space, iced::event::Status::Ignored));
+    assert_eq!(h.media_state(), Some(("vid-1".into(), true, 0.0)));
+    assert!(!h.viewer_key(Named::Space, iced::event::Status::Captured));
+    assert_eq!(h.media_state().unwrap().1, true);
+    assert!(h.viewer_key(Named::Space, iced::event::Status::Ignored));
+    assert_eq!(h.media_state().unwrap().1, false);
+
+    // Clicking halfway along the bar seeks there and stays paused.
+    h.click(Point::new(bar.x + bar.width / 2.0, bar.y + bar.height / 2.0));
+    let (id, playing, at) = h.media_state().unwrap();
+    assert_eq!(id, "vid-1");
+    assert!(!playing, "a paused seek must not start playing");
+    assert!((25.0..=35.0).contains(&at), "seeked to about halfway, got {at}");
+    assert!(h.focused(super::SEEK), "clicking the bar focuses it");
+
+    // With the bar focused, right steps the video, not the gallery.
+    h.press(keyboard::Key::Named(Named::ArrowRight), keyboard::Modifiers::NONE);
+    let (id, playing, stepped) = h.media_state().unwrap();
+    assert_eq!(id, "vid-1", "focused bar keeps the arrow");
+    assert!(!playing);
+    assert_eq!(stepped, at + 1.0);
+    assert!(!h.viewer_key(Named::ArrowRight, iced::event::Status::Captured));
+
+    // Unfocused, right walks the gallery as before.
+    assert!(h.viewer_key(Named::ArrowRight, iced::event::Status::Ignored));
+    assert_eq!(h.media_state(), Some(("vid-2".into(), false, 0.0)));
+    assert!(h.has_text("0:30", Scope::Window));
+
+    // Seeking while playing keeps playing.
+    assert!(h.viewer_key(Named::Space, iced::event::Status::Ignored));
+    h.system(Message::MediaSeek(10));
+    assert_eq!(h.media_state(), Some(("vid-2".into(), true, 10.0)));
+}

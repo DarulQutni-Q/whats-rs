@@ -38,6 +38,7 @@ const PICTURES: usize = 48;
 
 pub const SEARCH: &str = "search";
 pub const COMPOSER: &str = "composer";
+pub const SEEK: &str = "media-seek";
 pub const FORWARD: &str = "forward";
 pub const FIND: &str = "find";
 pub const JOIN: &str = "join-link";
@@ -103,6 +104,8 @@ pub enum Message {
     MediaStep(i32),
     MediaZoom(i32),
     MediaPlay,
+    /// Dragging the seek bar: move the label now, seek when it settles.
+    MediaScrub(u32),
     MediaSeek(u32),
     MediaMute,
     InlinePlay(String),
@@ -861,6 +864,22 @@ fn borderless() -> window::settings::PlatformSpecific {
     Default::default()
 }
 
+/// Viewer shortcuts. A key a widget already took (the seek bar stepping,
+/// a focused button, typing) is left alone, so left and right only walk
+/// the gallery while the seek bar does not have focus.
+fn media_keys(event: iced::Event, status: iced::event::Status, _window: window::Id) -> Option<Message> {
+    if status == iced::event::Status::Captured { return None; }
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, repeat, .. }) => match key.as_ref() {
+            keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some(Message::MediaStep(-1)),
+            keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some(Message::MediaStep(1)),
+            keyboard::Key::Named(keyboard::key::Named::Space) if !repeat => Some(Message::MediaPlay),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn updates() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(64, async |mut out| {
         use iced::futures::SinkExt;
@@ -916,13 +935,16 @@ impl App {
                 iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Attached(Some(path))),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Key(Shortcut::Escape)),
-                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some(Message::MediaStep(-1)),
-                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some(Message::MediaStep(1)),
                     keyboard::Key::Character("k" | "n") if modifiers.command() => Some(Message::Key(Shortcut::Search)),
                     _ => None,
                 },
                 _ => None,
             }),
+            if self.media.is_some() {
+                iced::event::listen_with(media_keys)
+            } else {
+                Subscription::none()
+            },
             if self.composer.voice.is_some() || self.composer.playback.as_ref().is_some_and(compose::Playback::playing) || self.access.enabled() {
                 let quick = self.composer.playback.as_ref().is_some_and(compose::Playback::playing);
                 iced::time::every(std::time::Duration::from_millis(if quick { 100 } else { 250 })).map(|_| Message::ServiceTick)
@@ -1435,7 +1457,7 @@ impl App {
         let frame = t.pictures.get(&id).or_else(|| t.thumbs.get(&id)).cloned();
         let video = m.kind == "video";
         self.media = Some(MediaViewer { chat: chat.clone(), id: id.clone(), frame, zoom: 1, started: false, playing: false,
-            position: 0.0, muted: false, task: None, error: None });
+            position: 0.0, muted: false, scrubbing: false, preview: false, task: None, error: None });
         if download && self.fetching.insert(id.clone()) {
             self.tell(Command::Download { chat, id });
         }
@@ -1447,14 +1469,15 @@ impl App {
         let Some(m) = self.message(&v.id) else { return Task::none() };
         let Some(path) = m.path.clone().filter(|p| Path::new(p).is_file()) else { return Task::none() };
         let kind = m.kind.clone();
-        if !play && kind == "video" { return Task::none(); }
         self.media_key = self.media_key.wrapping_add(1);
         let key = self.media_key;
         let v = self.media.as_mut().unwrap();
         v.started = true;
-        v.playing = play || kind == "gif" || kind == "sticker" || kind == "video";
+        // A paused video only grabs the frame at the seek point.
+        v.preview = !play && kind == "video";
+        v.playing = play || kind == "gif" || kind == "sticker";
         v.error = None;
-        let (task, handle) = Task::stream(media_frames(key, path, kind, v.position, v.muted)).abortable();
+        let (task, handle) = Task::stream(media_frames(key, path, kind, v.position, v.muted, v.preview)).abortable();
         v.task = Some(handle.abort_on_drop());
         task
     }
@@ -1550,7 +1573,8 @@ impl App {
                 if let Some(v) = &mut self.media { v.zoom = (v.zoom + delta).clamp(1, 4); }
             }
             Message::MediaPlay => {
-                if let Some(v) = &mut self.media {
+                if self.media.as_ref().is_some_and(|v| self.message(&v.id).is_some_and(|m| matches!(m.kind.as_str(), "video" | "gif" | "sticker")))
+                    && let Some(v) = &mut self.media {
                     if v.playing {
                         v.task.take();
                         v.playing = false;
@@ -1560,9 +1584,23 @@ impl App {
                     }
                 }
             }
+            Message::MediaScrub(seconds) => {
+                if let Some(v) = &mut self.media {
+                    v.position = seconds as f32;
+                    v.scrubbing = true;
+                }
+                // Keyboard steps have no release, so settle on a timer;
+                // a stale timer finds a different position and does nothing.
+                return Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(300)).await },
+                    move |()| Message::MediaSeek(seconds));
+            }
             Message::MediaSeek(seconds) => {
-                if let Some(v) = &mut self.media { v.position = seconds as f32; }
-                return self.start_media(true);
+                let Some(v) = &mut self.media else { return Task::none() };
+                if v.scrubbing && v.position as u32 != seconds { return Task::none(); }
+                v.scrubbing = false;
+                v.position = seconds as f32;
+                let playing = v.playing;
+                return self.start_media(playing);
             }
             Message::MediaMute => {
                 if let Some(v) = &mut self.media {
@@ -1579,7 +1617,7 @@ impl App {
                     let chat = t.chat.clone();
                     let where_ = chat.clone();
                     let which = id.clone();
-                    let stream = media_frames(0, path, m.kind.clone(), 0.0, true);
+                    let stream = media_frames(0, path, m.kind.clone(), 0.0, true, false);
                     let (task, handle) = Task::stream(stream).map(move |message| match message {
                         Message::MediaFrame(_, frame, _) => Message::InlineFrame(where_.clone(), which.clone(), frame),
                         Message::MediaEnded(_, _) => Message::InlineStop(where_.clone(), which.clone()),
@@ -1628,14 +1666,15 @@ impl App {
             Message::MediaFrame(key, frame, position) => {
                 if key == self.media_key && let Some(v) = &mut self.media {
                     v.frame = Some(frame);
-                    v.position = position;
+                    if !v.scrubbing { v.position = position; }
                 }
             }
             Message::MediaEnded(key, error) => {
                 if key == self.media_key && let Some(v) = &mut self.media {
                     v.playing = false;
                     v.error = error;
-                    v.position = 0.0;
+                    // A seek preview ends at the seek point, not at zero.
+                    if v.preview { v.preview = false; } else { v.position = 0.0; }
                 }
             }
             Message::Panel(act) => return self.panel(act),
@@ -2478,11 +2517,13 @@ struct MediaViewer {
     playing: bool,
     position: f32,
     muted: bool,
+    scrubbing: bool,
+    preview: bool,
     task: Option<iced::task::Handle>,
     error: Option<String>,
 }
 
-fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -> impl iced::futures::Stream<Item = Message> {
+fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool, preview: bool) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(1, async move |mut out| {
         use iced::futures::SinkExt;
         use tokio::io::AsyncReadExt;
@@ -2520,15 +2561,16 @@ fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -
             ffmpeg.kill_on_drop(true).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped());
             #[cfg(windows)]
             ffmpeg.creation_flags(0x08000000);
-            ffmpeg.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-re"]);
+            ffmpeg.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file"]);
+            if !preview { ffmpeg.arg("-re"); }
             if kind == "gif" { ffmpeg.args(["-stream_loop", "-1"]); }
             let format = if Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) { "gif" } else { "mov" };
             let seek = format!("{start:.3}");
             let mut child = ffmpeg.args(["-ss", &seek, "-f", format, "-i"]).arg(&path).args([
                 "-map", "0:v:0", "-an", "-sn", "-vf",
                 "fps=24,scale=800:450:force_original_aspect_ratio=decrease,pad=800:450:(ow-iw)/2:(oh-ih)/2",
-                "-pix_fmt", "rgba", "-f", "rawvideo", "-threads", "1", "pipe:1",
-            ]).spawn().map_err(|_| "Could not start the player. Reinstall whats-rs.")?;
+                "-pix_fmt", "rgba", "-f", "rawvideo", "-threads", "1",
+            ]).args(preview.then_some(["-frames:v", "1"]).into_iter().flatten()).arg("pipe:1").spawn().map_err(|_| "Could not start the player. Reinstall whats-rs.")?;
             let mut audio = None;
             let mut frames = 0;
             let mut stdout = child.stdout.take().ok_or("Could not start playback.")?;
@@ -2539,7 +2581,7 @@ fn media_frames(key: u64, path: String, kind: String, start: f32, muted: bool) -
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     _ => return Err("Playback stopped while decoding this media."),
                 }
-                if frames == 0 && kind == "video" && !muted {
+                if frames == 0 && kind == "video" && !muted && !preview {
                     let mut player = tokio::process::Command::new(crate::bundle::tool("ffplay"));
                     player.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                     #[cfg(windows)]

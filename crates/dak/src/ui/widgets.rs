@@ -1,8 +1,11 @@
 //! Small building blocks from the design system.
 use super::theme::Palette;
 use super::{Element, Message};
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::{Space, button, container, image, row, scrollable, svg, text};
-use iced::{Background, Border, Center, Color, Font, Length, Padding, Shadow, Vector, font, padding};
+use iced::{Background, Border, Center, Color, Event, Font, Length, Padding, Rectangle, Renderer, Shadow, Size, Theme, Vector, font, keyboard, mouse, padding};
 use std::sync::LazyLock;
 
 pub const REGULAR: Font = Font::with_name("Roboto");
@@ -152,3 +155,111 @@ pub fn ticks<'a>(p: &'static Palette, status: u8, ink: Color) -> Element<'a> {
 
 pub fn gap<'a>(w: f32, h: f32) -> Element<'a> { Space::new().width(w).height(h).into() }
 pub fn pad(top: f32, right: f32, bottom: f32, left: f32) -> Padding { padding::top(top).right(right).bottom(bottom).left(left) }
+
+/// The video seek bar. iced's slider cannot take focus, so this one can:
+/// click or drag to scrub, and while it has focus left and right step the
+/// video instead of walking the gallery.
+pub fn seek_bar<'a>(p: &'static Palette, at: u32, total: u32) -> Element<'a> {
+    Element::new(SeekBar { p, at: at.min(total), total })
+}
+
+struct SeekBar {
+    p: &'static Palette,
+    at: u32,
+    total: u32,
+}
+
+#[derive(Default)]
+struct SeekState {
+    focused: bool,
+    dragging: bool,
+}
+
+impl Focusable for SeekState {
+    fn is_focused(&self) -> bool { self.focused }
+    fn focus(&mut self) { self.focused = true; }
+    fn unfocus(&mut self) { self.focused = false; }
+}
+
+impl SeekBar {
+    fn seconds_at(&self, bounds: Rectangle, x: f32) -> u32 {
+        let part = ((x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
+        (part * self.total as f32).round() as u32
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for SeekBar {
+    fn size(&self) -> Size<Length> { Size::new(Length::Fill, Length::Fixed(24.0)) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<SeekState>() }
+    fn state(&self) -> tree::State { tree::State::new(SeekState::default()) }
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Length::Fill, 24.0)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, _: &Renderer, operation: &mut dyn Operation) {
+        operation.focusable(Some(&iced::advanced::widget::Id::new(super::SEEK)), layout.bounds(), tree.state.downcast_mut::<SeekState>());
+    }
+
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &Renderer, _: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _: &Rectangle) {
+        let state = tree.state.downcast_mut::<SeekState>();
+        let bounds = layout.bounds();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(point) = cursor.position_over(bounds) {
+                    state.focused = true;
+                    state.dragging = true;
+                    shell.publish(Message::MediaScrub(self.seconds_at(bounds, point.x)));
+                    shell.capture_event();
+                } else {
+                    state.focused = false;
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                if let Some(point) = cursor.position() {
+                    shell.publish(Message::MediaScrub(self.seconds_at(bounds, point.x)));
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                state.dragging = false;
+                shell.publish(Message::MediaSeek(self.at));
+                shell.capture_event();
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) if state.focused => {
+                let step = if modifiers.shift() { 10 } else { 1 };
+                let to = match key.as_ref() {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some(self.at.saturating_sub(step)),
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some((self.at + step).min(self.total)),
+                    keyboard::Key::Named(keyboard::key::Named::Home) => Some(0),
+                    keyboard::Key::Named(keyboard::key::Named::End) => Some(self.total),
+                    _ => None,
+                };
+                if let Some(to) = to {
+                    shell.publish(Message::MediaScrub(to));
+                    shell.capture_event();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(&self, _: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &Renderer) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) { mouse::Interaction::Pointer } else { mouse::Interaction::None }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
+        use iced::advanced::Renderer as _;
+        let b = layout.bounds();
+        if !b.intersects(viewport) { return; }
+        let focused = tree.state.downcast_ref::<SeekState>().focused;
+        let part = if self.total == 0 { 0.0 } else { self.at as f32 / self.total as f32 };
+        let mut bar = |bounds: Rectangle, radius: f32, ink: Color| {
+            renderer.fill_quad(renderer::Quad { bounds, border: iced::border::rounded(radius), ..renderer::Quad::default() }, ink);
+        };
+        bar(Rectangle { x: b.x, y: b.center_y() - 2.0, width: b.width, height: 4.0 }, 2.0, self.p.line_strong.scale_alpha(0.45));
+        bar(Rectangle { x: b.x, y: b.center_y() - 2.0, width: b.width * part, height: 4.0 }, 2.0, self.p.accent);
+        let handle = if focused { 8.0 } else { 7.0 };
+        bar(Rectangle { x: (b.x + b.width * part - handle).clamp(b.x, b.x + b.width - handle * 2.0),
+            y: b.center_y() - handle, width: handle * 2.0, height: handle * 2.0 }, handle, self.p.accent);
+    }
+}

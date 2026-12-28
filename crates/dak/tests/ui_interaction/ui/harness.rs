@@ -109,6 +109,7 @@ pub struct Probe {
     pub texts: Vec<TextEntry>,
     pub scrollables: Vec<ScrollInfo>,
     pub inputs: Vec<InputInfo>,
+    pub focusables: Vec<(Option<Id>, Rectangle, bool)>,
     pending_scroll: Option<ScrollInfo>,
     active_scrolls: Vec<ScrollInfo>,
 }
@@ -168,7 +169,9 @@ impl Operation for Probe {
         self.scrollables.push(info);
     }
 
-    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, _state: &mut dyn Focusable) {}
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+        self.focusables.push((id.cloned(), bounds, state.is_focused()));
+    }
 
     fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn TextInput) {
         self.inputs.push(InputInfo {
@@ -553,6 +556,48 @@ impl Harness {
     }
 
     pub fn app_event(&mut self, event: &crate::protocol::Event) { self.app.store.apply(900_001, event, 0).unwrap(); }
+
+    /// Synthetic downloaded videos in a chat, oldest first: (id, seconds, path).
+    pub fn app_videos(&mut self, chat: &str, videos: &[(&str, i64, &str)]) {
+        let now = crate::engine::now();
+        let messages = videos.iter().enumerate().map(|(i, (id, seconds, _))| BridgeMessage {
+            forwarded: None, album: None, thumb: None, link: None, mentions: None,
+            id: (*id).into(), chat: chat.into(), sender: Some(chat.into()),
+            sender_name: None, from_me: false, ts: now - 900 + i as i64 * 100,
+            kind: "video".into(), text: String::new(), status: 3, quote: None,
+            media: Some(crate::protocol::Media {
+                mime: Some("video/mp4".into()), name: None, size: None,
+                width: Some(800), height: Some(450), seconds: Some(*seconds), waveform: None,
+            }),
+        }).collect();
+        self.app_event(&BridgeEvent::Messages { messages, origin: Origin::History });
+        for (id, _, path) in videos {
+            self.app.store.set_path(chat, id, path).unwrap();
+        }
+    }
+
+    /// The open viewer as (message id, playing, position seconds).
+    pub fn media_state(&self) -> Option<(String, bool, f32)> {
+        self.app.media.as_ref().map(|v| (v.id.clone(), v.playing, v.position))
+    }
+
+    /// Feed a key through the viewer's subscription mapping, as the window
+    /// would. Returns whether it became a message.
+    pub fn viewer_key(&mut self, key: Named, status: iced::event::Status) -> bool {
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::NONE,
+            text: None,
+            repeat: false,
+        });
+        match super::super::media_keys(event, status, window::Id::unique()) {
+            Some(message) => { self.system(message); true }
+            None => false,
+        }
+    }
 
     pub fn app_photo(&mut self, id: &str, path: &str) {
         self.app.avatars.known.insert(id.into(), path.into());
